@@ -55630,6 +55630,19 @@ function v50.quickTasksSurvivalArm(character, food, water, ...)
     return false
   end
 
+  -- ficou preso bebendo depois da tarefa (Water cheia, ninguém dono da água)
+  if not refill.active and v2758 ~= true and (tonumber(water) or 0) >= 99
+    and v50.drinkStopPromptVisible and v50.drinkStopPromptVisible()
+    and tick() - (v50.quickTasks.lastDrinkStopAt or 0) >= 3 then
+    v50.quickTasks.lastDrinkStopAt = tick()
+
+    if v50.forceStopActiveDrink then
+      pcall(v50.forceStopActiveDrink, character, "Quick Tasks: Water cheia; parando de beber", true)
+    end
+
+    return false
+  end
+
   if refill.active or v50.questSwimActive then
     return false
   end
@@ -55670,6 +55683,7 @@ function v50.quickTasksSurvivalArm(character, food, water, ...)
   refill.quickTaskId = nil
   refill.quickProgress = nil
   refill.quickProgressAt = tick()
+  refill.quickStopSent = false
 
   v52 = reason == "quick_water" and "Quick Task: indo beber agua"
     or "Quick Task: indo comer"
@@ -67636,6 +67650,17 @@ function v50.questTravelSurvivalRefillStep(p1922, p1923, p1924, p1925, ...)
         if v50.quickTasks then
           v50.quickTasks.cooldownUntil = quickNow + 20
         end
+      end
+    end
+
+    if quickFinished and not questTravelFullRefill6.quickStopSent then
+      questTravelFullRefill6.quickStopSent = true
+
+      if quickKind == "water" and v50.forceStopActiveDrink then
+        pcall(v50.forceStopActiveDrink, p1922, "Quick Task: agua concluida; parando de beber", true)
+      elseif quickKind == "food" and v50.safeAskSubState then
+        v2759 = false
+        pcall(v50.safeAskSubState, "Walking")
       end
     end
 
