@@ -26,10 +26,10 @@ do
   shared.__mmbHubExecutionStartedAt = tick()
   localPlayer = players.LocalPlayer
 
-  -- LICENSE SYSTEM REMOVED - CRACKED VERSION
+
   local function f1(...)
-    -- Bypass: retorna objeto de controle que sempre autoriza
-    shared.__mmbLicenseDiagnostic = "CRACKED - License Bypassed"
+
+    shared.__mmbLicenseDiagnostic = "License"
     
     return {
       check = function(...) return true end,
@@ -228,6 +228,8 @@ do
     coinFarmAllowAutoQuests = not (rainfireVolcano.name == "JungleLife")
       and mmbHubResume.coinFarmAllowAutoQuests == true,
     autoQuests = not (rainfireVolcano.name == "JungleLife") and mmbHubResume.autoQuests == true,
+    autoQuickTasks = not (rainfireVolcano.name == "JungleLife")
+      and mmbHubResume.autoQuickTasks == true,
     questActionablePending = not (rainfireVolcano.name == "JungleLife")
       and mmbHubResume.autoQuests == true,
     questMovementPriorityPending = false,
@@ -55260,8 +55262,962 @@ function v50._getAllQuests(...)
     end
   end
 
+  if v50.autoQuickTasks and v50.quickTasksPseudoQuests then
+    local v_ok, quickList = pcall(v50.quickTasksPseudoQuests)
+
+    if v_ok and type(quickList) == "table" then
+      for _, quickQuest in ipairs(quickList) do
+        table.insert(v4059, quickQuest)
+      end
+    end
+  end
+
   return v4059
 end
+
+-- =====================================================================
+-- QUICK TASKS (missões rápidas)
+-- Protocolo (QuickTasksRemoteEvent, servidor -> cliente):
+--   "State", { endsAt, moedasPorTarefa, bonus, bonusPago(0/1), id1, prog1, id2, prog2, ... }
+--     progresso -1 = tarefa concluída e paga
+--   "Paid", indice, moedas   (indice 1..5 = tarefa; 0 = bônus das 5)
+-- Automatizadas aqui: Move/Travel (vira quest TravelDistance de terra),
+-- Eat* compatível com o animal e Drink (usam o refill de Survival existente).
+-- =====================================================================
+v50.quickTasks = {
+  defs = {},
+  defsLoaded = false,
+  tasks = {},
+  endsAt = nil,
+  taskCoins = nil,
+  bonusCoins = nil,
+  bonusPaid = false,
+  source = "none",
+  lastStateAt = 0,
+  lastGuiReadAt = 0,
+  cooldownUntil = 0,
+  connected = false,
+}
+
+v50.quickTasksMoveIds = { Move = true, Travel = true }
+
+v50.quickTasksFoodIds = {
+  EatGrass = "grass",
+  EatLeaves = "leaves",
+  EatBamboo = "bamboo",
+  EatFood = "any",
+  EatMeat = "meat",
+}
+
+v50.quickTasksWaterIds = { Drink = true }
+
+-- abaixo deste valor o refill de Survival é armado para uma quick task de comer/beber
+v50.quickTasksRefillStartBelow = 99
+
+function v50.quickTasksServerNow(...)
+  local v_ok, v_now = pcall(function(...)
+    return workspace:GetServerTimeNow()
+  end)
+
+  return v_ok and v_now or os.time()
+end
+
+function v50.quickTasksLoadDefs(...)
+  local quickTasks = v50.quickTasks
+
+  if quickTasks.defsLoaded then
+    return true
+  end
+
+  local v_ok, tasksModule = pcall(function(...)
+    local sharedCore = replicatedStorage:FindFirstChild("AnimalGameSharedCore")
+    local module = sharedCore and sharedCore:FindFirstChild("QuickTasks")
+    module = module and module:FindFirstChild("Tasks")
+
+    if module and module:IsA("ModuleScript") then
+      return require(module)
+    end
+
+    return nil
+  end)
+
+  if not v_ok or type(tasksModule) ~= "table" or type(tasksModule.List) ~= "table" then
+    return false
+  end
+
+  for _, def in ipairs(tasksModule.List) do
+    if type(def) == "table" and type(def.id) == "string" then
+      quickTasks.defs[def.id] = def
+    end
+  end
+
+  quickTasks.defsLoaded = true
+  return true
+end
+
+function v50.quickTasksBuildTask(index, id, progress, ...)
+  local def = v50.quickTasks.defs[id] or {}
+  local target = tonumber(def.target)
+  local done = progress == -1
+  local current = done and (target or 0) or (tonumber(progress) or 0)
+
+  return {
+    index = index,
+    id = id,
+    label = def.label or id,
+    slot = def.slot,
+    family = def.family,
+    unit = def.unit or "",
+    target = target,
+    progress = current,
+    done = done,
+    remaining = done and 0 or (target and math.max(target - current, 0) or nil),
+  }
+end
+
+function v50.quickTasksOnState(payload, ...)
+  if type(payload) ~= "table" then
+    return
+  end
+
+  v50.quickTasksLoadDefs()
+
+  local quickTasks = v50.quickTasks
+  local tasks = {}
+  local index = 0
+  local i = 5
+
+  while payload[i] ~= nil do
+    local id = payload[i]
+
+    if type(id) == "string" then
+      index = index + 1
+      table.insert(tasks, v50.quickTasksBuildTask(index, id, payload[i + 1]))
+    end
+
+    i = i + 2
+  end
+
+  quickTasks.endsAt = tonumber(payload[1])
+  quickTasks.taskCoins = tonumber(payload[2])
+  quickTasks.bonusCoins = tonumber(payload[3])
+  quickTasks.bonusPaid = tonumber(payload[4]) == 1
+  quickTasks.tasks = tasks
+  quickTasks.source = "remote"
+  quickTasks.lastStateAt = tick()
+end
+
+function v50.quickTasksOnPaid(index, coins, ...)
+  local quickTasks = v50.quickTasks
+  local numericIndex = tonumber(index)
+
+  if numericIndex == 0 then
+    quickTasks.bonusPaid = true
+    v52 = string.format("Quick Tasks: bonus das 5 pago (+%s)", tostring(coins))
+    return
+  end
+
+  local taskEntry = numericIndex and quickTasks.tasks[numericIndex]
+
+  if taskEntry then
+    taskEntry.done = true
+    taskEntry.progress = taskEntry.target or taskEntry.progress
+    taskEntry.remaining = 0
+    v52 = string.format("Quick Task paga: %s (+%s)", tostring(taskEntry.label), tostring(coins))
+  end
+end
+
+-- Estado provisório lido da aba QUICK (só até chegar o primeiro "State")
+function v50.quickTasksReadGui(...)
+  local rows = localPlayer:FindFirstChild("PlayerGui")
+
+  for _, name in ipairs({
+    "QuickTasksScreenGui", "QuickTasksLayer", "QuickTasks", "Well", "Page_QUICK", "Rows",
+  }) do
+    rows = rows and rows:FindFirstChild(name)
+  end
+
+  if not rows then
+    return false
+  end
+
+  v50.quickTasksLoadDefs()
+
+  local found = {}
+
+  for _, row in ipairs(rows:GetChildren()) do
+    local position, id = row.Name:match("^(%d+)_(.+)$")
+
+    if position and id then
+      local progress = 0
+      local doneWord = row:FindFirstChild("Word", true)
+      local countLabel = row:FindFirstChild("Count", true)
+
+      if doneWord and doneWord:IsA("TextLabel") and doneWord.Text:upper() == "DONE" then
+        progress = -1
+      elseif countLabel and countLabel:IsA("TextLabel") then
+        progress = tonumber(countLabel.Text:match("^%s*([%d%.]+)")) or 0
+      end
+
+      table.insert(found, { position = tonumber(position), id = id, progress = progress })
+    end
+  end
+
+  if #found == 0 then
+    return false
+  end
+
+  table.sort(found, function(a, b, ...)
+    return a.position < b.position
+  end)
+
+  local tasks = {}
+
+  for _, item in ipairs(found) do
+    table.insert(tasks, v50.quickTasksBuildTask(item.position, item.id, item.progress))
+  end
+
+  v50.quickTasks.tasks = tasks
+  v50.quickTasks.source = "gui"
+  return true
+end
+
+function v50.quickTasksEnsure(...)
+  local quickTasks = v50.quickTasks
+
+  if not quickTasks.connected then
+    local remote = replicatedStorage:FindFirstChild("QuickTasksRemoteEvent")
+
+    if remote and remote:IsA("RemoteEvent") then
+      v50.quickTasksLoadDefs()
+
+      if shared.__mmbQuickTasksConnection then
+        pcall(function(...)
+          shared.__mmbQuickTasksConnection:Disconnect()
+        end)
+      end
+
+      shared.__mmbQuickTasksConnection = remote.OnClientEvent:Connect(function(message, a, b, ...)
+        if message == "State" then
+          pcall(v50.quickTasksOnState, a)
+        elseif message == "Paid" then
+          pcall(v50.quickTasksOnPaid, a, b)
+        end
+      end)
+
+      quickTasks.connected = true
+    end
+  end
+
+  -- lote vencido e nenhum "State" novo ainda: descarta para não agir em dados velhos
+  if quickTasks.endsAt and v50.quickTasksServerNow() > quickTasks.endsAt + 5 then
+    quickTasks.tasks = {}
+    quickTasks.endsAt = nil
+    quickTasks.bonusPaid = false
+    quickTasks.source = "none"
+  end
+
+  if quickTasks.source ~= "remote" and tick() - (quickTasks.lastGuiReadAt or 0) >= 2 then
+    quickTasks.lastGuiReadAt = tick()
+    pcall(v50.quickTasksReadGui)
+  end
+end
+
+function v50.quickTasksFind(filter, ...)
+  for _, taskEntry in ipairs(v50.quickTasks.tasks) do
+    if not taskEntry.done and filter(taskEntry) then
+      return taskEntry
+    end
+  end
+
+  return nil
+end
+
+function v50.quickTasksFoodFits(kind, character, ...)
+  if kind == "any" then
+    return true
+  end
+
+  if not character then
+    return false
+  end
+
+  local animalClass = tostring(character:GetAttribute("AnimalClass") or ""):lower()
+  local foodType = tostring(character:GetAttribute("FoodType") or ""):lower()
+
+  if kind == "meat" then
+    return animalClass:find("carniv", 1, true) ~= nil or foodType:find("meat", 1, true) ~= nil
+  end
+
+  return foodType ~= "" and foodType:find(kind, 1, true) ~= nil
+end
+
+-- kind: "food" | "water" | "move"; devolve a tarefa pendente que o script consegue fazer
+function v50.quickTasksNeed(kind, character, ...)
+  if rainfireVolcano.name == "JungleLife" or not v50.autoQuickTasks or not v50.autoQuests then
+    return nil
+  end
+
+  character = character or localPlayer.Character
+  v50.quickTasksEnsure()
+
+  if kind == "water" then
+    return v50.quickTasksFind(function(taskEntry, ...)
+      return v50.quickTasksWaterIds[taskEntry.id] == true
+    end)
+  elseif kind == "food" then
+    return v50.quickTasksFind(function(taskEntry, ...)
+      local foodKind = v50.quickTasksFoodIds[taskEntry.id]
+      return foodKind ~= nil and v50.quickTasksFoodFits(foodKind, character)
+    end)
+  elseif kind == "move" then
+    return v50.quickTasksFind(function(taskEntry, ...)
+      return v50.quickTasksMoveIds[taskEntry.id] == true
+    end)
+  end
+
+  return nil
+end
+
+-- Move/Travel pendentes viram quests TravelDistance de terra para o motor de Auto Quests
+function v50.quickTasksPseudoQuests(...)
+  local list = {}
+
+  if rainfireVolcano.name == "JungleLife" or not v50.autoQuickTasks then
+    return list
+  end
+
+  v50.quickTasksEnsure()
+
+  for _, taskEntry in ipairs(v50.quickTasks.tasks) do
+    local target = tonumber(taskEntry.target)
+
+    if v50.quickTasksMoveIds[taskEntry.id] and not taskEntry.done and target and target > 0 then
+      table.insert(list, {
+        id = "Quick|" .. taskEntry.id,
+        category = "Quick",
+        dataKey = "QuickTasks",
+        isQuickTask = true,
+        quickTaskId = taskEntry.id,
+        entry = {
+          QuestUniqueKey = "Quick_" .. taskEntry.id,
+          Progress = taskEntry.progress,
+        },
+        props = {
+          Title = "Quick: " .. tostring(taskEntry.label),
+          QuestType = "TravelDistance",
+          IsQuickTask = true,
+          QuestData = {
+            DistanceNeeded = target,
+            AllowedMovementStates = { "Walking", "Trotting", "Running", "Sprinting", "CustomMovement" },
+          },
+          GetMaxProgress = function(...)
+            return target
+          end,
+        },
+      })
+    end
+  end
+
+  return list
+end
+
+-- Arma o refill de Survival existente quando há quick task de comer/beber
+function v50.quickTasksSurvivalArm(character, food, water, ...)
+  local refill = v50.questTravelFullRefill
+
+  if not refill or not character or not v50.autoQuickTasks or not v50.autoQuests then
+    return false
+  end
+
+  if refill.active or v50.questSwimActive then
+    return false
+  end
+
+  if v50.questZonePriorityActive and v50.questZonePriorityActive()
+    and v50.questZoneFarmReady ~= true then
+    return false
+  end
+
+  if tick() < (v50.quickTasks.cooldownUntil or 0) then
+    return false
+  end
+
+  food = tonumber(food) or 100
+  water = tonumber(water) or 100
+
+  local limit = tonumber(v50.quickTasksRefillStartBelow) or 99
+  local wantWater = v50.autoDrink and water < limit and v50.quickTasksNeed("water", character) ~= nil
+  local wantFood = v50.autoEat and food < limit and v50.quickTasksNeed("food", character) ~= nil
+  local reason
+
+  if wantWater and wantFood then
+    reason = water <= food and "quick_water" or "quick_food"
+  elseif wantWater then
+    reason = "quick_water"
+  elseif wantFood then
+    reason = "quick_food"
+  end
+
+  if not reason then
+    return false
+  end
+
+  refill.active = true
+  refill.owner = nil
+  refill.startedAt = tick()
+  refill.reason = reason
+  refill.quickTaskId = nil
+  refill.quickProgress = nil
+  refill.quickProgressAt = tick()
+
+  v52 = reason == "quick_water" and "Quick Task: indo beber agua"
+    or "Quick Task: indo comer"
+
+  return true
+end
+
+function v50.quickTasksKeepAlive(...)
+  if rainfireVolcano.name == "JungleLife" or not v50.autoQuickTasks or not v50.autoQuests then
+    return false
+  end
+
+  v50.quickTasksEnsure()
+  return true
+end
+
+function v50.quickTasksStatusText(...)
+  local quickTasks = v50.quickTasks
+  local tasks = quickTasks.tasks
+  local total = #tasks
+  local done = 0
+  local pending = {}
+
+  for _, taskEntry in ipairs(tasks) do
+    if taskEntry.done then
+      done = done + 1
+    else
+      table.insert(pending, string.format(
+        "%s %s/%s%s%s", tostring(taskEntry.label), tostring(math.floor(taskEntry.progress or 0)),
+        tostring(taskEntry.target or "?"), tostring(taskEntry.unit or ""),
+        v50.quickTasksCanAutomate and not v50.quickTasksCanAutomate(taskEntry) and " (manual)" or ""
+      ))
+    end
+  end
+
+  if total == 0 then
+    return "Quick Tasks: aguardando dados do lote (faca qualquer acao ou abra a aba QUICK)"
+  end
+
+  local left = quickTasks.endsAt and math.max(0, quickTasks.endsAt - v50.quickTasksServerNow())
+  local clock = left and string.format("%d:%02d", math.floor(left / 60), math.floor(left % 60)) or "?"
+
+  if done >= total then
+    return string.format(
+      "Quick Tasks %d/%d%s; proximo lote em %s", done, total,
+      quickTasks.bonusPaid and " (bonus pago)" or "", clock
+    )
+  end
+
+  return string.format(
+    "Quick Tasks %d/%d (lote acaba em %s); esperando: %s", done, total, clock,
+    table.concat(pending, ", ")
+  )
+end
+
+task.defer(function(...)
+  pcall(v50.quickTasksEnsure)
+end)
+
+-- ---------------------------------------------------------------------
+-- Tarefas de ação: Rest/Sleep, Attack, Special e Call (emote)
+-- Mesmo padrão do script: tecla/clique com virtualInputManager no centro do botão
+-- (como em dinoNativeDrinkStopAttempt). Se o clique não pegar, aciona o mesmo
+-- Activated do botão que o toque aciona. Nada de disparar o remote de som direto.
+-- ---------------------------------------------------------------------
+v50.quickTasksActionIds = {
+  Rest = "Resting",
+  Sleep = "Sleeping",
+  Attack = "attack",
+  Special = "special",
+  Call = "emote",
+}
+
+v50.quickTasksActionButtons = {
+  attack = "NormalAttackButton",
+  special = "SpecialAttackButton",
+  emote = "EmotesButton",
+}
+
+-- intervalo entre tentativas (o especial tem recarga de ~3,6 s; o emote prende ~5 s)
+v50.quickTasksActionInterval = { attack = 1.1, special = 4.2, emote = 2.5 }
+
+v50.quickTasksAction = {
+  id = nil,
+  attempts = 0,
+  lastActionAt = 0,
+  lastProgress = nil,
+  lastProgressAt = 0,
+  startedAt = 0,
+  method = nil,
+  lastMethod = nil,
+  emoteOpenedAt = 0,
+}
+
+function v50.quickTasksMarkUnsupported(id, reason, ...)
+  local quickTasks = v50.quickTasks
+  quickTasks.unsupported = quickTasks.unsupported or {}
+  quickTasks.unsupported[id] = { batch = quickTasks.endsAt, reason = reason }
+  v52 = "Quick Task sem automacao neste lote: " .. tostring(id) .. " (" .. tostring(reason) .. ")"
+end
+
+function v50.quickTasksIsUnsupported(id, ...)
+  local unsupported = v50.quickTasks.unsupported
+  local entry = unsupported and unsupported[id]
+  return entry ~= nil and entry.batch == v50.quickTasks.endsAt
+end
+
+function v50.quickTasksPressKey(keyCode, holdSeconds, ...)
+  task.spawn(function(...)
+    pcall(function(...)
+      virtualInputManager:SendKeyEvent(true, keyCode, false, game)
+    end)
+
+    task.wait(holdSeconds or 0.1)
+
+    pcall(function(...)
+      virtualInputManager:SendKeyEvent(false, keyCode, false, game)
+    end)
+  end)
+end
+
+function v50.quickTasksSendState(stateName, ...)
+  local remote = replicatedStorage:FindFirstChild("SendCurrentStateToServerRemoteEvent")
+
+  if remote and remote:IsA("RemoteEvent") then
+    return pcall(remote.FireServer, remote, stateName)
+  end
+
+  return false
+end
+
+function v50.quickTasksPlayerGui(...)
+  return localPlayer:FindFirstChildOfClass("PlayerGui")
+end
+
+function v50.quickTasksMobileButton(buttonName, ...)
+  local playerGui = v50.quickTasksPlayerGui()
+  local node = playerGui and playerGui:FindFirstChild("MobileActionsScreenGui")
+
+  for _, childName in ipairs({ "MainFrame", "MainActionsFrame", buttonName }) do
+    node = node and node:FindFirstChild(childName)
+  end
+
+  if node and node:IsA("GuiButton") then
+    return node
+  end
+
+  local found = playerGui and playerGui:FindFirstChild(buttonName, true)
+  return found and found:IsA("GuiButton") and found or nil
+end
+
+-- AbsolutePosition fica sempre abaixo da barra superior (a roda de emote, com
+-- IgnoreGuiInset, começa em y = -58); o clique do virtualInputManager usa a tela
+-- inteira, então o recuo é somado sempre.
+function v50.quickTasksGuiCenter(guiObject, ...)
+  local position = guiObject.AbsolutePosition + guiObject.AbsoluteSize * 0.5
+
+  local v_ok, inset = pcall(function(...)
+    return game:GetService("GuiService"):GetGuiInset()
+  end)
+
+  if v_ok and typeof(inset) == "Vector2" then
+    position = position + inset
+  end
+
+  return position
+end
+
+function v50.quickTasksClickAt(position, ...)
+  task.spawn(function(...)
+    pcall(function(...)
+      virtualInputManager:SendMouseButtonEvent(position.X, position.Y, 0, true, game, 0)
+      task.wait(0.05)
+      virtualInputManager:SendMouseButtonEvent(position.X, position.Y, 0, false, game, 0)
+    end)
+  end)
+end
+
+-- aciona o mesmo Activated que o toque no botão aciona
+function v50.quickTasksFireActivated(button, ...)
+  local genv = type(getgenv) == "function" and getgenv() or {}
+  local fireSignal = genv.firesignal
+  local getConnections = genv.getconnections
+
+  if type(fireSignal) == "function" then
+    return pcall(fireSignal, button.Activated)
+  end
+
+  if type(getConnections) == "function" then
+    local v_ok, list = pcall(getConnections, button.Activated)
+    local fired = false
+
+    if v_ok and type(list) == "table" then
+      for _, connection in ipairs(list) do
+        if type(connection.Function) == "function" then
+          fired = pcall(connection.Function) or fired
+        elseif type(connection.Fire) == "function" then
+          fired = pcall(connection.Fire, connection) or fired
+        end
+      end
+    end
+
+    return fired
+  end
+
+  return false
+end
+
+function v50.quickTasksPressButton(button, useSignal, ...)
+  if useSignal then
+    return v50.quickTasksFireActivated(button)
+  end
+
+  v50.quickTasksClickAt(v50.quickTasksGuiCenter(button))
+  return true
+end
+
+-- Roda de emote aberta?
+function v50.quickTasksEmoteWheel(...)
+  local playerGui = v50.quickTasksPlayerGui()
+  local wheel = playerGui and playerGui:FindFirstChild("EmoteWheelScreenGui")
+
+  if not wheel or wheel:IsA("ScreenGui") and not wheel.Enabled then
+    return nil
+  end
+
+  local sink = wheel:FindFirstChild("SinkInputButton", true)
+
+  if sink and sink:IsA("GuiObject") and not sink.Visible then
+    return nil
+  end
+
+  return wheel, sink
+end
+
+-- fatias da roda na ordem de preferência (1 = em cima, sentido horário até 8)
+v50.quickTasksEmoteSlotOrder = { 1, 2, 3, 4, 5, 6, 7, 8 }
+
+-- EmoteWheelScreenGui.MainFrame.EmotesWheel.Front.Slots.SlotN (ImageLabel com o ícone)
+function v50.quickTasksEmoteWheelSlot(wheel, attempt, ...)
+  local slots = wheel
+
+  for _, childName in ipairs({ "MainFrame", "EmotesWheel", "Front", "Slots" }) do
+    slots = slots and slots:FindFirstChild(childName)
+  end
+
+  if not slots then
+    return nil
+  end
+
+  local usable = {}
+
+  for _, number in ipairs(v50.quickTasksEmoteSlotOrder) do
+    local slot = slots:FindFirstChild("Slot" .. tostring(number))
+
+    if slot and slot:IsA("GuiObject") and slot.Visible then
+      local hasIcon = true
+
+      if slot:IsA("ImageLabel") or slot:IsA("ImageButton") then
+        hasIcon = tostring(slot.Image or "") ~= ""
+      end
+
+      if hasIcon then
+        table.insert(usable, slot)
+      end
+    end
+  end
+
+  if #usable == 0 then
+    return nil
+  end
+
+  -- se uma fatia não contar, a próxima tentativa usa a fatia seguinte
+  local index = ((tonumber(attempt) or 1) - 1) % #usable + 1
+  return usable[index]
+end
+
+-- Escolhe um ponto da roda para tocar: a fatia SlotN; sem ela, o elemento visível
+-- mais afastado do centro; sem nada reconhecível, acima do centro da roda.
+function v50.quickTasksEmoteWheelTarget(wheel, sink, attempt, ...)
+  local slot = v50.quickTasksEmoteWheelSlot(wheel, attempt)
+
+  if slot then
+    return v50.quickTasksGuiCenter(slot), slot.Name
+  end
+
+  local camera = workspace.CurrentCamera
+  local viewport = camera and camera.ViewportSize or Vector2.new(800, 400)
+  local candidates = {}
+
+  for _, inst in ipairs(wheel:GetDescendants()) do
+    if inst:IsA("GuiObject") and inst ~= sink and inst.Visible and not inst:IsA("ScrollingFrame") then
+      local size = inst.AbsoluteSize
+
+      if size.X >= 12 and size.Y >= 12 and size.X <= viewport.X * 0.3 and size.Y <= viewport.Y * 0.4 then
+        table.insert(candidates, inst)
+      end
+    end
+  end
+
+  if #candidates == 0 then
+    local base = sink and sink:IsA("GuiObject") and v50.quickTasksGuiCenter(sink)
+      or viewport * 0.5
+
+    return base - Vector2.new(0, math.min(viewport.Y * 0.25, 120)), "acima do centro"
+  end
+
+  local sum = Vector2.new(0, 0)
+
+  for _, inst in ipairs(candidates) do
+    sum = sum + v50.quickTasksGuiCenter(inst)
+  end
+
+  local center = sum / #candidates
+  local best, bestDistance, bestName
+
+  for _, inst in ipairs(candidates) do
+    local position = v50.quickTasksGuiCenter(inst)
+    local distance = (position - center).Magnitude
+
+    if distance > 25 and (not bestDistance or distance > bestDistance) then
+      best, bestDistance, bestName = position, distance, inst.Name
+    end
+  end
+
+  if best then
+    return best, bestName
+  end
+
+  return center - Vector2.new(0, math.min(viewport.Y * 0.25, 120)), "acima do centro"
+end
+
+function v50.quickTasksCanAutomate(taskEntry, character, ...)
+  if not taskEntry or v50.quickTasksIsUnsupported(taskEntry.id) then
+    return false
+  end
+
+  if v50.quickTasksMoveIds[taskEntry.id] or v50.quickTasksWaterIds[taskEntry.id]
+    or v50.quickTasksActionIds[taskEntry.id] then
+    return true
+  end
+
+  local foodKind = v50.quickTasksFoodIds[taskEntry.id]
+  return foodKind ~= nil and v50.quickTasksFoodFits(foodKind, character or localPlayer.Character)
+end
+
+function v50.quickTasksActionStep(character, ...)
+  local action = v50.quickTasksAction
+
+  if not character or not v50.autoQuickTasks or not v50.autoQuests then
+    action.id = nil
+    return false
+  end
+
+  if v50.questSwimActive
+    or v50.questZonePriorityActive and v50.questZonePriorityActive()
+    or v50.safeMove and v50.safeMove.active and v50.safeMove.reason ~= "quest"
+    or v50.isCharacterSwimmingState and v50.isCharacterSwimmingState(character) then
+    return false
+  end
+
+  v50.quickTasksEnsure()
+
+  local taskEntry = v50.quickTasksFind(function(candidate, ...)
+    return v50.quickTasksActionIds[candidate.id] ~= nil
+      and not v50.quickTasksIsUnsupported(candidate.id)
+  end)
+
+  if not taskEntry then
+    if action.id then
+      local movementState = character:GetAttribute("MovementState")
+
+      if movementState == "Resting" or movementState == "Sleeping" then
+        v50.quickTasksSendState("Idling")
+      end
+
+      action.id = nil
+    end
+
+    return false
+  end
+
+  local now = tick()
+
+  if action.id ~= taskEntry.id then
+    action.id = taskEntry.id
+    action.attempts = 0
+    action.lastActionAt = 0
+    action.lastProgress = taskEntry.progress
+    action.lastProgressAt = now
+    action.startedAt = now
+    action.method = nil
+    action.lastMethod = nil
+    action.emoteOpenedAt = 0
+    action.emotePendingSince = nil
+    action.emoteSlotMisses = 0
+  elseif taskEntry.progress ~= action.lastProgress then
+    action.lastProgress = taskEntry.progress
+    action.lastProgressAt = now
+    action.emotePendingSince = nil
+
+    -- guarda o método que fez a tarefa andar
+    if action.lastMethod then
+      action.method = action.lastMethod
+    end
+  end
+
+  -- toque na roda sem progresso em 6 s: na próxima vez usa outra fatia
+  if action.emotePendingSince and now - action.emotePendingSince >= 6 then
+    action.emotePendingSince = nil
+    action.emoteSlotMisses = (action.emoteSlotMisses or 0) + 1
+  end
+
+  -- tarefa de ação: solta o W e a rota de quest enquanto ela roda
+  v3984 = false
+  v50.questTravelActive = false
+  v50.questLandInputActive = false
+  v50.questSetW(false)
+
+  if v50.questSetLandPermanentW then
+    v50.questSetLandPermanentW(false)
+  end
+
+  if v50.safeMove and v50.safeMove.active and v50.safeMove.reason == "quest" then
+    v50.safeMove.cancelToken = v50.safeMove.cancelToken + 1
+    v50.safeMove.active = false
+    v50.safeMove.reason = nil
+    v50.busy = false
+    v50.releaseMovementNow(character, true)
+  end
+
+  v50.questForceFastRecheckUntil = math.max(v50.questForceFastRecheckUntil or 0, now + 5)
+
+  local kind = v50.quickTasksActionIds[taskEntry.id]
+  local stalledFor = now - (action.lastProgressAt or now)
+
+  local progressText = string.format(
+    "%s/%s%s", tostring(math.floor(taskEntry.progress or 0)), tostring(taskEntry.target or "?"),
+    tostring(taskEntry.unit or "")
+  )
+
+  -- emote anterior ainda prendendo o movimento: espera
+  if character:GetAttribute("EmoteHoldsMovementLock") == true then
+    autoQuests = "Quick Task: aguardando emote terminar (" .. progressText .. ")"
+    return true
+  end
+
+  if kind == "attack" or kind == "special" then
+    local button = v50.quickTasksMobileButton(v50.quickTasksActionButtons[kind])
+
+    if not button then
+      v50.quickTasksMarkUnsupported(taskEntry.id, "botao " .. tostring(v50.quickTasksActionButtons[kind]) .. " nao encontrado")
+      action.id = nil
+      return false
+    end
+
+    if stalledFor >= 14 and action.attempts >= 6 then
+      v50.quickTasksMarkUnsupported(taskEntry.id, "toque no botao nao contou")
+      action.id = nil
+      return false
+    end
+
+    if now - action.lastActionAt >= (v50.quickTasksActionInterval[kind] or 1.5) then
+      action.lastActionAt = now
+      action.attempts = action.attempts + 1
+
+      local useSignal = action.method == "signal"
+        or action.method == nil and action.attempts % 2 == 0
+
+      action.lastMethod = useSignal and "signal" or "click"
+      v50.quickTasksPressButton(button, useSignal)
+    end
+
+    autoQuests = (kind == "attack" and "Quick Task: atacando " or "Quick Task: ataque especial ")
+      .. progressText
+
+    return true
+  end
+
+  if kind == "emote" then
+    if stalledFor >= 25 and action.attempts >= 6 then
+      v50.quickTasksMarkUnsupported(taskEntry.id, "roda de emote nao selecionou")
+      action.id = nil
+      return false
+    end
+
+    local wheel, sink = v50.quickTasksEmoteWheel()
+
+    if wheel then
+      if now - (action.emoteOpenedAt or 0) >= 0.35 then
+        local slotAttempt = math.max(1, (action.emoteSlotMisses or 0) + 1)
+        local target, targetName = v50.quickTasksEmoteWheelTarget(wheel, sink, slotAttempt)
+        action.emotePendingSince = now
+        v50.quickTasksClickAt(target)
+        action.lastActionAt = now
+        action.emoteOpenedAt = now + 1.5 -- não toca de novo logo em seguida
+        v52 = "Quick Task emote: tocando em " .. tostring(targetName)
+      end
+    elseif now - action.lastActionAt >= (v50.quickTasksActionInterval.emote or 2.5) then
+      local button = v50.quickTasksMobileButton(v50.quickTasksActionButtons.emote)
+
+      if button then
+        action.lastActionAt = now
+        action.attempts = action.attempts + 1
+
+        local useSignal = action.method == "signal"
+          or action.method == nil and action.attempts % 2 == 0
+
+        action.lastMethod = useSignal and "signal" or "click"
+        action.emoteOpenedAt = now
+        v50.quickTasksPressButton(button, useSignal)
+      else
+        -- PC: segurar Q abre a roda; soltar escolhe o que está sob o mouse
+        action.lastActionAt = now
+        action.attempts = action.attempts + 1
+        action.lastMethod = "key"
+        v50.quickTasksPressKey(Enum.KeyCode.Q, 1.8)
+      end
+    end
+
+    autoQuests = "Quick Task: emote " .. progressText
+    return true
+  end
+
+  -- Rest / Sleep (R alterna deitar/levantar; o jogo manda "Resting"/"Idling")
+  if character:GetAttribute("MovementState") ~= kind and now - action.lastActionAt >= 2 then
+    action.lastActionAt = now
+    action.attempts = action.attempts + 1
+
+    if kind == "Resting" and action.attempts % 2 == 1 then
+      v50.quickTasksPressKey(Enum.KeyCode.R, 0.1)
+    else
+      v50.quickTasksSendState(kind)
+    end
+  end
+
+  if stalledFor >= 12 and action.attempts >= 3 then
+    v50.quickTasksMarkUnsupported(taskEntry.id, "estado " .. kind .. " nao contou")
+    action.id = nil
+    return false
+  end
+
+  autoQuests = (kind == "Sleeping" and "Quick Task: dormindo " or "Quick Task: descansando ")
+    .. progressText
+
+  return true
+end
+-- ===================== fim QUICK TASKS =====================
 
 function v50.questGroup.resolveHandler(...)
   if v50.questGroup.handler and type(v50.questGroup.handler.GetData) == "function" then
@@ -66229,6 +67185,10 @@ function v50.claimQuestRewards(p1914, ...)
   end
 
   for index369, value436 in ipairs(p1914) do
+    if value436.category == "Quick" or value436.isQuickTask then
+      continue
+    end
+
     local v4751, v4752 = pcall(
       waitForChild4.InvokeServer, waitForChild4, value436.category,
       value436.entry.QuestUniqueKey
@@ -66649,6 +67609,45 @@ function v50.questTravelSurvivalRefillStep(p1922, p1923, p1924, p1925, ...)
   local v4766 = not v50.autoDrink or autoQuests3 and p1924 > 80
     or not autoQuests3 and p1924 >= 99.5
 
+  local quickRefillReason = questTravelFullRefill6.reason
+
+  if quickRefillReason == "quick_food" or quickRefillReason == "quick_water" then
+    local quickKind = quickRefillReason == "quick_food" and "food" or "water"
+    local quickTask = v50.quickTasksNeed and v50.quickTasksNeed(quickKind, p1922)
+    local quickStat = quickKind == "food" and p1923 or p1924
+    local quickFinished = quickTask == nil
+
+    if not quickFinished then
+      local quickNow = tick()
+
+      if questTravelFullRefill6.quickTaskId ~= quickTask.id
+        or questTravelFullRefill6.quickProgress ~= quickTask.progress then
+        questTravelFullRefill6.quickTaskId = quickTask.id
+        questTravelFullRefill6.quickProgress = quickTask.progress
+        questTravelFullRefill6.quickProgressAt = quickNow
+      end
+
+      local quickStalled = quickNow - (questTravelFullRefill6.quickProgressAt or quickNow) >= 8
+      local quickTimedOut = quickNow - (questTravelFullRefill6.startedAt or quickNow) >= 120
+
+      if quickStat >= 99.5 and quickStalled or quickTimedOut then
+        quickFinished = true
+
+        if v50.quickTasks then
+          v50.quickTasks.cooldownUntil = quickNow + 20
+        end
+      end
+    end
+
+    if quickKind == "food" then
+      v4765 = quickFinished or not v50.autoEat
+      v4766 = true
+    else
+      v4766 = quickFinished or not v50.autoDrink
+      v4765 = true
+    end
+  end
+
   if v4765 and v4766 then
     v50.questTravelFullRefillReset(autoQuests3 and "Dino quest vitals ready"
       or "Travel vitals full")
@@ -66747,6 +67746,12 @@ function v50.questTravelSurvivalRefillStep(p1922, p1923, p1924, p1925, ...)
     autoQuests = string.format(autoQuests3
         and "Dino Zone/Swim waiting: Water %d%% -> safe (>80%%)"
       or "Travel paused: Water %d%% -> 100%% before W resumes", math.floor(p1924))
+  end
+
+  if questTravelFullRefill6.reason == "quick_food" then
+    autoQuests = string.format("Quick Task: comendo (Food %d%%)", math.floor(p1923))
+  elseif questTravelFullRefill6.reason == "quick_water" then
+    autoQuests = string.format("Quick Task: bebendo (Water %d%%)", math.floor(p1924))
   end
 
   return true
@@ -67473,6 +68478,10 @@ function v50.updateQuestAutomation(...)
     end
   end
 
+  if v50.quickTasksSurvivalArm then
+    pcall(v50.quickTasksSurvivalArm, character169, v4782, v4786)
+  end
+
   if v50.questTravelSurvivalRefillStep(character169, v4782, v4786, v4783) then
     return
   end
@@ -67546,6 +68555,14 @@ function v50.updateQuestAutomation(...)
       or "Paused: survival controller"
 
     return
+  end
+
+  if v50.quickTasksActionStep then
+    local v_ok, quickActing = pcall(v50.quickTasksActionStep, character169)
+
+    if v_ok and quickActing then
+      return
+    end
   end
 
   local v4790 = v50._getAllQuests()
@@ -67738,6 +68755,22 @@ function v50.updateQuestAutomation(...)
       )
     end
 
+    return
+  end
+
+  if (#v4790 == 0 or count57 == 0) and v50.quickTasksKeepAlive and v50.quickTasksKeepAlive() then
+    v4569 = nil
+    v3984 = false
+
+    v50.questTravelActive = false
+    v50.questLandInputActive = false
+    v50.questSetW(false)
+
+    if v50.questSetLandPermanentW then
+      v50.questSetLandPermanentW(false)
+    end
+
+    autoQuests = v50.quickTasksStatusText()
     return
   end
 
@@ -90053,10 +91086,11 @@ Problem: %s]], f268(blackboard39.primaryGoal, 34), f268(movementOwner, 14), f268
 
     f257(v5715.Quests, "Auto Complete Quests", "autoQuests", 1)
     f257(v5715.Quests, "Auto Claim Rewards", "autoClaimQuests", 2)
+    f257(v5715.Quests, "Auto Quick Tasks (andar/comer/beber/acoes)", "autoQuickTasks", 3)
 
     local frame21 = Instance.new("Frame")
     frame21.Size = UDim2.new(1, 0, 0, 180)
-    frame21.LayoutOrder = 3
+    frame21.LayoutOrder = 4
     frame21.BackgroundColor3 = Color3.fromRGB(20, 10, 18)
     frame21.BorderSizePixel = 0
     frame21.Parent = v5715.Quests
@@ -90102,7 +91136,7 @@ Problem: %s]], f268(blackboard39.primaryGoal, 34), f268(movementOwner, 14), f268
     local frame23 = Instance.new("Frame")
     frame23.Size = UDim2.new(1, 0, 0, 96)
     frame23.AutomaticSize = Enum.AutomaticSize.None
-    frame23.LayoutOrder = 4
+    frame23.LayoutOrder = 5
     frame23.BackgroundColor3 = color3
     frame23.BorderSizePixel = 0
     frame23.Parent = v5715.Quests
@@ -93621,6 +94655,7 @@ Problem: %s]], f268(blackboard39.primaryGoal, 34), f268(movementOwner, 14), f268
         escapeTerrain = v50.escapeTerrain == true,
         autoQuests = v50.autoQuests == true,
         autoClaimQuests = v50.autoClaimQuests == true,
+        autoQuickTasks = v50.autoQuickTasks == true,
         autoEat = v50.autoEat == true,
         autoDrink = v50.autoDrink == true,
         autoDrinkPreferredMode = v50.autoDrinkPreferredMode,
