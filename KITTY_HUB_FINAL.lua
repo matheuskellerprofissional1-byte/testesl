@@ -774,6 +774,17 @@ function v50.savannahParkingSurvivalPending(p20, p21, p22, ...)
       return nil, p21, p22
     end
   end
+
+  -- PRIORIDADE QUICK TASKS: Se há Quick Tasks de ação pendentes (emote, attack, rest, etc)
+  -- e não estamos em situação crítica (< 20%), espera as Quick Tasks terminarem
+  if v50.quickTasksHasPendingActions and v50.quickTasksHasPendingActions() then
+    local survivalCritical = p21 < 20 or p22 < 20
+    if not survivalCritical then
+      -- Quick Tasks têm prioridade - não inicia survival agora
+      return nil, p21, p22
+    end
+  end
+
   local survivalArbiter = v50.survivalArbiter
   local reason = v50.safeMove and v50.safeMove.active and v50.safeMove.reason or nil
   local v54 = v50.autoEat == true and p21 < 80
@@ -4714,14 +4725,42 @@ task.spawn(function(...)
   end
 end)
 
-v50.staminaGuardEnabled = true
+-- STAMINA GUARD DESABILITADO - Não seta stamina infinita mais
+-- Agora só verifica se tem stamina disponível antes de correr
+v50.staminaGuardEnabled = false
 v50.staminaGuardLastCorrectionAt = 0
+v50.staminaMinimumToRun = 15  -- Stamina mínima para permitir correr
 
-function v50.staminaGuardApply(p192, ...)
-  if not v50.staminaGuardEnabled or not p192 or not p192.Parent then
+-- Verifica se tem stamina suficiente para correr (NÃO seta mais!)
+function v50.staminaCheckAvailable(p192, ...)
+  if not p192 or not p192.Parent then
     return false
   end
 
+  local stamina = p192:GetAttribute("Stamina")
+  local staminaRanOut = p192:GetAttribute("StaminaRanOut")
+  local serverExhausted = p192:GetAttribute("ServerExhausted")
+
+  if type(stamina) ~= "number" then
+    return false
+  end
+
+  -- Retorna false se estiver exausto ou sem stamina suficiente
+  if staminaRanOut == true or serverExhausted == true then
+    return false
+  end
+
+  return stamina >= (v50.staminaMinimumToRun or 15)
+end
+
+-- Função legada mantida para compatibilidade, mas agora só verifica
+function v50.staminaGuardApply(p192, ...)
+  if not v50.staminaGuardEnabled then
+    -- Modo desabilitado: apenas verifica, não seta
+    return v50.staminaCheckAvailable(p192)
+  end
+
+  -- Código original (só roda se staminaGuardEnabled = true)
   local stamina = p192:GetAttribute("Stamina")
 
   if type(stamina) ~= "number" then
@@ -4747,10 +4786,13 @@ function v50.staminaGuardApply(p192, ...)
   return v246 or (p192:GetAttribute("Stamina") or 0) >= 100
 end
 
+-- Loop removido quando staminaGuardEnabled = false
 task.spawn(function(...)
   while v50.alive do
-    pcall(function(...) v50.staminaGuardApply(localPlayer.Character) end)
-    task.wait(0.05)
+    if v50.staminaGuardEnabled then
+      pcall(function(...) v50.staminaGuardApply(localPlayer.Character) end)
+    end
+    task.wait(0.1)
   end
 end)
 
@@ -56189,6 +56231,29 @@ function v50.quickTasksCanAutomate(taskEntry, character, ...)
   return foodKind ~= nil and v50.quickTasksFoodFits(foodKind, character or localPlayer.Character)
 end
 
+-- Verifica se há Quick Tasks de ação pendentes (emote, attack, rest, etc)
+-- Usado para dar prioridade sobre fome/sede
+function v50.quickTasksHasPendingActions(...)
+  if not v50.autoQuickTasks or not v50.autoQuests then
+    return false
+  end
+
+  v50.quickTasksEnsure()
+
+  local pendingAction = v50.quickTasksFind(function(candidate, ...)
+    return v50.quickTasksActionIds[candidate.id] ~= nil
+      and not v50.quickTasksIsUnsupported(candidate.id)
+  end)
+
+  return pendingAction ~= nil
+end
+
+-- Verifica se Quick Tasks de ação estão em execução
+function v50.quickTasksActionInProgress(...)
+  local action = v50.quickTasksAction
+  return action and action.id ~= nil
+end
+
 function v50.quickTasksActionStep(character, ...)
   local action = v50.quickTasksAction
 
@@ -56197,9 +56262,15 @@ function v50.quickTasksActionStep(character, ...)
     return false
   end
 
+  -- PRIORIDADE: Quick Tasks de ação (emote, attack, rest, etc) têm prioridade sobre fome/sede
+  -- Só interrompe para survival se estiver em estado CRÍTICO (< 20%)
+  local food = character:GetAttribute("Food") or 100
+  local water = character:GetAttribute("Water") or 100
+  local survivalCritical = food < 20 or water < 20
+
   if v50.questSwimActive
-    or v50.questZonePriorityActive and v50.questZonePriorityActive()
-    or v50.safeMove and v50.safeMove.active and v50.safeMove.reason ~= "quest"
+    or (survivalCritical and v50.questZonePriorityActive and v50.questZonePriorityActive())
+    or v50.safeMove and v50.safeMove.active and v50.safeMove.reason ~= "quest" and survivalCritical
     or v50.isCharacterSwimmingState and v50.isCharacterSwimmingState(character) then
     return false
   end
@@ -61926,6 +61997,16 @@ function v50.questSetW(p1792, p1793, ...)
       and (v50.questLandPermanentW.active or v50.questLandPermanentW.bound
         or v50.questLandPermanentW.steerBound) then
       v50.questReleaseLandPermanentW()
+    end
+  end
+
+  -- VERIFICAÇÃO DE STAMINA: não corre se não tiver stamina suficiente
+  if p1792 and not v50.staminaGuardEnabled then
+    local character = localPlayer and localPlayer.Character
+    if character and not v50.staminaCheckAvailable(character) then
+      -- Sem stamina suficiente, não permite correr
+      v52 = "Sem stamina para correr - esperando recuperar"
+      return
     end
   end
 
