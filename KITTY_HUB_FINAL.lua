@@ -55755,16 +55755,20 @@ v50.quickTasksActionIds = {
   Attack = "attack",
   Special = "special",
   Call = "emote",
+  Spit = "spit",      -- Cuspir veneno (cobras, etc)
+  Spout = "spout",    -- Esguicho (baleias)
 }
 
 v50.quickTasksActionButtons = {
   attack = "NormalAttackButton",
   special = "SpecialAttackButton",
   emote = "EmotesButton",
+  spit = "SpecialAttackButton",   -- Spit usa o mesmo botão de especial
+  spout = "SpecialAttackButton",  -- Spout usa o mesmo botão de especial
 }
 
 -- intervalo entre tentativas (o especial tem recarga de ~3,6 s; o emote prende ~5 s)
-v50.quickTasksActionInterval = { attack = 1.1, special = 4.2, emote = 2.5 }
+v50.quickTasksActionInterval = { attack = 1.1, special = 4.2, emote = 2.5, spit = 3.5, spout = 3.5 }
 
 v50.quickTasksAction = {
   id = nil,
@@ -55814,6 +55818,161 @@ function v50.quickTasksSendState(stateName, ...)
 
   return false
 end
+
+-- =====================================================================
+-- REMOTES DIRETOS (mais confiável que clicar em botões)
+-- =====================================================================
+
+-- Pega dados do animal atual para os remotes
+function v50.quickTasksGetAnimalData(...)
+  local character = localPlayer.Character
+  if not character then return nil end
+
+  local head = character:FindFirstChild("Head")
+  if not head then return nil end
+
+  return {
+    character = character,
+    head = head,
+    position = head.Position,
+    animalType = character:GetAttribute("AnimalType") or "Mammals",
+    animalName = character:GetAttribute("AnimalName") or "Unknown",
+    animalAge = character:GetAttribute("AnimalAge") or "Adult",
+    playerName = localPlayer.Name
+  }
+end
+
+-- Dispara ataque especial via remote direto
+function v50.quickTasksFireSpecialAttackRemote(...)
+  local data = v50.quickTasksGetAnimalData()
+  if not data then return false end
+
+  local remote = replicatedStorage:FindFirstChild("ReplicateEffectsRemoteEvent")
+  if not remote then return false end
+
+  local pos = data.position
+  local success = pcall(function(...)
+    remote:FireServer("SpecialAttackSound", vector.create(pos.X, pos.Y, pos.Z), {
+      AnimalType = data.animalType,
+      AnimalName = data.animalName,
+      AnimalAge = data.animalAge,
+      PartRef = data.head
+    })
+  end)
+
+  if success then
+    v52 = "Quick Task: ataque especial disparado via remote"
+  end
+
+  return success
+end
+
+-- Dispara ataque normal via remote direto
+function v50.quickTasksFireAttackRemote(...)
+  local data = v50.quickTasksGetAnimalData()
+  if not data then return false end
+
+  local remote = replicatedStorage:FindFirstChild("ReplicateEffectsRemoteEvent")
+  if not remote then return false end
+
+  local pos = data.position
+  local success = pcall(function(...)
+    remote:FireServer("AttackSound", vector.create(pos.X, pos.Y, pos.Z), {
+      AnimalType = data.animalType,
+      AnimalName = data.animalName,
+      AnimalAge = data.animalAge,
+      PartRef = data.head
+    })
+  end)
+
+  if success then
+    v52 = "Quick Task: ataque normal disparado via remote"
+  end
+
+  return success
+end
+
+-- Dispara emote via remote direto
+function v50.quickTasksFireEmoteRemote(emoteName, ...)
+  local data = v50.quickTasksGetAnimalData()
+  if not data then return false end
+
+  local remote = replicatedStorage:FindFirstChild("ReplicateEffectsRemoteEvent")
+  if not remote then return false end
+
+  emoteName = emoteName or "AlarmCall"
+
+  local pos = data.position
+  local success = pcall(function(...)
+    remote:FireServer("EmoteSound", vector.create(pos.X, pos.Y, pos.Z), {
+      AnimalType = data.animalType,
+      AnimalName = data.animalName,
+      AnimalAge = data.animalAge,
+      PartRef = data.head,
+      EmoteName = emoteName,
+      PlayerName = data.playerName
+    })
+  end)
+
+  if success then
+    v52 = "Quick Task: emote " .. tostring(emoteName) .. " disparado via remote"
+  end
+
+  return success
+end
+
+-- Dispara Spit (cuspir veneno) via remote direto
+function v50.quickTasksFireSpitRemote(...)
+  local data = v50.quickTasksGetAnimalData()
+  if not data then return false end
+
+  local remote = replicatedStorage:FindFirstChild("ReplicateEffectsRemoteEvent")
+  if not remote then return false end
+
+  local pos = data.position
+  local success = pcall(function(...)
+    remote:FireServer("SpitAttackSound", vector.create(pos.X, pos.Y, pos.Z), {
+      AnimalType = data.animalType,
+      AnimalName = data.animalName,
+      AnimalAge = data.animalAge,
+      PartRef = data.head
+    })
+  end)
+
+  if success then
+    v52 = "Quick Task: spit disparado via remote"
+  end
+
+  return success
+end
+
+-- Dispara Spout (esguicho de baleia) via remote direto
+function v50.quickTasksFireSpoutRemote(...)
+  local data = v50.quickTasksGetAnimalData()
+  if not data then return false end
+
+  local remote = replicatedStorage:FindFirstChild("ReplicateEffectsRemoteEvent")
+  if not remote then return false end
+
+  local pos = data.position
+  local success = pcall(function(...)
+    remote:FireServer("SpoutSound", vector.create(pos.X, pos.Y, pos.Z), {
+      AnimalType = data.animalType,
+      AnimalName = data.animalName,
+      AnimalAge = data.animalAge,
+      PartRef = data.head
+    })
+  end)
+
+  if success then
+    v52 = "Quick Task: spout disparado via remote"
+  end
+
+  return success
+end
+
+-- Configuração: usar remotes diretos (true) ou clique em botões (false)
+v50.quickTasksUseDirectRemotes = true
 
 function v50.quickTasksPlayerGui(...)
   return localPlayer:FindFirstChildOfClass("PlayerGui")
@@ -56131,7 +56290,43 @@ function v50.quickTasksActionStep(character, ...)
     return true
   end
 
-  if kind == "attack" or kind == "special" then
+  if kind == "attack" or kind == "special" or kind == "spit" or kind == "spout" then
+    -- MÉTODO DIRETO: usar remotes em vez de clicar em botões
+    if v50.quickTasksUseDirectRemotes then
+      if stalledFor >= 20 and action.attempts >= 10 then
+        v50.quickTasksMarkUnsupported(taskEntry.id, "remote direto nao contou")
+        action.id = nil
+        return false
+      end
+
+      if now - action.lastActionAt >= (v50.quickTasksActionInterval[kind] or 1.5) then
+        action.lastActionAt = now
+        action.attempts = action.attempts + 1
+        action.lastMethod = "remote"
+
+        if kind == "special" then
+          v50.quickTasksFireSpecialAttackRemote()
+        elseif kind == "spit" then
+          v50.quickTasksFireSpitRemote()
+        elseif kind == "spout" then
+          v50.quickTasksFireSpoutRemote()
+        else
+          v50.quickTasksFireAttackRemote()
+        end
+      end
+
+      local kindLabels = {
+        attack = "Quick Task: atacando (remote) ",
+        special = "Quick Task: ataque especial (remote) ",
+        spit = "Quick Task: cuspindo veneno (remote) ",
+        spout = "Quick Task: esguichando (remote) ",
+      }
+      autoQuests = (kindLabels[kind] or "Quick Task: acao (remote) ") .. progressText
+
+      return true
+    end
+
+    -- MÉTODO LEGADO: clicar em botões
     local button = v50.quickTasksMobileButton(v50.quickTasksActionButtons[kind])
 
     if not button then
@@ -56164,6 +56359,28 @@ function v50.quickTasksActionStep(character, ...)
   end
 
   if kind == "emote" then
+    -- MÉTODO DIRETO: usar remote em vez de clicar na roda
+    if v50.quickTasksUseDirectRemotes then
+      if stalledFor >= 25 and action.attempts >= 10 then
+        v50.quickTasksMarkUnsupported(taskEntry.id, "remote de emote nao contou")
+        action.id = nil
+        return false
+      end
+
+      if now - action.lastActionAt >= (v50.quickTasksActionInterval.emote or 2.5) then
+        action.lastActionAt = now
+        action.attempts = action.attempts + 1
+        action.lastMethod = "remote"
+
+        -- Dispara o emote diretamente via remote
+        v50.quickTasksFireEmoteRemote("AlarmCall")
+      end
+
+      autoQuests = "Quick Task: emote (remote) " .. progressText
+      return true
+    end
+
+    -- MÉTODO LEGADO: clicar na roda de emote
     if stalledFor >= 25 and action.attempts >= 6 then
       v50.quickTasksMarkUnsupported(taskEntry.id, "roda de emote nao selecionou")
       action.id = nil
