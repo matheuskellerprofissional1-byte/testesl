@@ -4833,6 +4833,7 @@ end
 -- Loop de monitoramento de stamina
 task.spawn(function(...)
   local lastStaminaWarning = 0
+  local lastStopAt = 0
 
   while v50.alive do
     if v50.staminaGuardEnabled then
@@ -4848,24 +4849,50 @@ task.spawn(function(...)
         local staminaRanOut = character:GetAttribute("StaminaRanOut")
         local serverExhausted = character:GetAttribute("ServerExhausted")
         local movementState = character:GetAttribute("MovementState") or ""
+        local sprintToggled = character:GetAttribute("SprintToggledOn")
 
-        -- Se stamina baixa e está correndo, mudar para caminhar
+        -- Se stamina baixa, parar TODA movimentação de quests
         if (stamina < 10 or staminaRanOut == true or serverExhausted == true) then
-          if movementState == "Running" or movementState == "Sprinting" or movementState == "Trotting" then
-            -- Mudar para caminhar
-            if askServerToSetSubStateRemoteFunction then
-              v50.safeAskSubState("Walking")
+          -- Desativar sprint toggle se estiver ativo
+          if sprintToggled == true then
+            pcall(function()
+              character:SetAttribute("SprintToggledOn", false)
+            end)
+          end
+
+          -- Soltar a tecla W para parar de andar
+          if tick() - lastStopAt > 1 then
+            -- Parar movimento de quest
+            if v50.questSetW then
+              pcall(v50.questSetW, false)
             end
 
+            -- Soltar tecla W
+            pcall(function()
+              virtualInputManager:SendKeyEvent(false, Enum.KeyCode.W, false, game)
+            end)
+
+            -- Mudar para Idling
+            if askServerToSetSubStateRemoteFunction then
+              v50.safeAskSubState("Idling")
+            end
+
+            -- Desativar flags de movimento
+            v50.questLandInputActive = false
+            v50.questTravelActive = false
+            v50.questMotionMoving = false
+
+            lastStopAt = tick()
+
             if tick() - lastStaminaWarning > 5 then
-              v52 = "Stamina baixa (" .. math.floor(stamina) .. "%) - parando de correr"
+              v52 = "Stamina muito baixa (" .. math.floor(stamina) .. "%) - PARANDO movimento até recuperar"
               lastStaminaWarning = tick()
             end
           end
         end
       end)
     end
-    task.wait(0.2)
+    task.wait(0.3)
   end
 end)
 
