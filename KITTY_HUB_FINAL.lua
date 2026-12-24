@@ -4614,6 +4614,24 @@ function v50.safeAskSubState(p187, p188, ...)
     return false
   end
 
+  -- VERIFICAÇÃO DE STAMINA: Se stamina baixa, não correr (apenas caminhar)
+  if not v50.staminaGuardEnabled then
+    local character = localPlayer and localPlayer.Character
+    if character then
+      local stamina = tonumber(character:GetAttribute("Stamina")) or 100
+      local staminaRanOut = character:GetAttribute("StaminaRanOut")
+      local serverExhausted = character:GetAttribute("ServerExhausted")
+
+      -- Se stamina < 15% ou está exausto, mudar para Walking
+      if stamina < 15 or staminaRanOut == true or serverExhausted == true then
+        if p187 == "Running" or p187 == "Sprinting" or p187 == "Trotting" then
+          p187 = "Walking"  -- Downgrade para caminhada
+          v52 = "Stamina baixa (" .. math.floor(stamina) .. "%) - caminhando ao invés de correr"
+        end
+      end
+    end
+  end
+
   if not v50.remoteSafetyPermit(
     askServerToSetSubStateRemoteFunction, "SubState:" .. tostring(p187), 0.05,
     tonumber(p188) or 0.12
@@ -4786,13 +4804,68 @@ function v50.staminaGuardApply(p192, ...)
   return v246 or (p192:GetAttribute("Stamina") or 0) >= 100
 end
 
--- Loop removido quando staminaGuardEnabled = false
+-- Retorna o estado de movimento apropriado baseado na stamina
+-- Se stamina baixa, retorna "Walking" ao invés de "Running"
+function v50.getAppropriateMovementState(preferredState, ...)
+  if v50.staminaGuardEnabled then
+    return preferredState or "Running"  -- Se stamina guard ativo, sempre permite
+  end
+
+  local character = localPlayer and localPlayer.Character
+  if not character then
+    return preferredState or "Running"
+  end
+
+  local stamina = tonumber(character:GetAttribute("Stamina")) or 100
+  local staminaRanOut = character:GetAttribute("StaminaRanOut")
+  local serverExhausted = character:GetAttribute("ServerExhausted")
+
+  -- Se stamina < 15% ou está exausto, só permite caminhar
+  if stamina < 15 or staminaRanOut == true or serverExhausted == true then
+    if preferredState == "Running" or preferredState == "Sprinting" or preferredState == "Trotting" then
+      return "Walking"
+    end
+  end
+
+  return preferredState or "Running"
+end
+
+-- Loop de monitoramento de stamina
 task.spawn(function(...)
+  local lastStaminaWarning = 0
+
   while v50.alive do
     if v50.staminaGuardEnabled then
+      -- Modo antigo: seta stamina infinita
       pcall(function(...) v50.staminaGuardApply(localPlayer.Character) end)
+    else
+      -- Modo novo: monitora stamina e para de correr se necessário
+      pcall(function(...)
+        local character = localPlayer.Character
+        if not character then return end
+
+        local stamina = tonumber(character:GetAttribute("Stamina")) or 100
+        local staminaRanOut = character:GetAttribute("StaminaRanOut")
+        local serverExhausted = character:GetAttribute("ServerExhausted")
+        local movementState = character:GetAttribute("MovementState") or ""
+
+        -- Se stamina baixa e está correndo, mudar para caminhar
+        if (stamina < 10 or staminaRanOut == true or serverExhausted == true) then
+          if movementState == "Running" or movementState == "Sprinting" or movementState == "Trotting" then
+            -- Mudar para caminhar
+            if askServerToSetSubStateRemoteFunction then
+              v50.safeAskSubState("Walking")
+            end
+
+            if tick() - lastStaminaWarning > 5 then
+              v52 = "Stamina baixa (" .. math.floor(stamina) .. "%) - parando de correr"
+              lastStaminaWarning = tick()
+            end
+          end
+        end
+      end)
     end
-    task.wait(0.1)
+    task.wait(0.2)
   end
 end)
 
