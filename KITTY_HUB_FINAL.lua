@@ -53443,6 +53443,90 @@ autoQuests = "Ready"
 v3985 = 0
 v3986 = false
 
+-- =====================================================================
+-- SISTEMA DE SKIP DE QUESTS TRAVADAS
+-- Se uma quest não progride por X segundos, pula para a próxima
+-- =====================================================================
+v50.questStallTracker = {
+  currentQuestId = nil,
+  lastProgress = 0,
+  lastProgressAt = 0,
+  stallTimeout = 30,       -- segundos sem progresso para considerar travada
+  skipDuration = 120,      -- segundos que a quest fica pulada
+  skippedQuests = {},      -- { [questId] = skipUntilTime }
+}
+
+-- Verifica se uma quest está temporariamente pulada
+function v50.isQuestTemporarilySkipped(questId, ...)
+  local tracker = v50.questStallTracker
+  local skipUntil = tracker.skippedQuests[questId]
+
+  if skipUntil and tick() < skipUntil then
+    return true
+  elseif skipUntil then
+    -- Timeout expirou, remover do skip
+    tracker.skippedQuests[questId] = nil
+  end
+
+  return false
+end
+
+-- Marca uma quest como temporariamente pulada
+function v50.skipStalledQuest(questId, reason, ...)
+  local tracker = v50.questStallTracker
+  tracker.skippedQuests[questId] = tick() + tracker.skipDuration
+  tracker.currentQuestId = nil
+  tracker.lastProgressAt = 0
+  v52 = "Quest pulada (sem progresso): " .. tostring(questId) .. " - " .. tostring(reason)
+end
+
+-- Atualiza o tracker de progresso (chamar quando quest faz progresso)
+function v50.updateQuestProgress(questId, progress, ...)
+  local tracker = v50.questStallTracker
+
+  if questId ~= tracker.currentQuestId then
+    -- Nova quest, resetar tracker
+    tracker.currentQuestId = questId
+    tracker.lastProgress = progress or 0
+    tracker.lastProgressAt = tick()
+  elseif progress and progress ~= tracker.lastProgress then
+    -- Quest fez progresso!
+    tracker.lastProgress = progress
+    tracker.lastProgressAt = tick()
+  end
+end
+
+-- Verifica se a quest atual está travada
+function v50.checkQuestStalled(questId, progress, ...)
+  local tracker = v50.questStallTracker
+
+  if not questId then return false end
+
+  -- Atualizar progresso
+  v50.updateQuestProgress(questId, progress)
+
+  -- Verificar se está travada
+  if tracker.currentQuestId == questId then
+    local stalledFor = tick() - tracker.lastProgressAt
+
+    if stalledFor >= tracker.stallTimeout then
+      -- Quest está travada! Pular para próxima
+      v50.skipStalledQuest(questId, string.format("sem progresso por %ds", math.floor(stalledFor)))
+      return true
+    end
+  end
+
+  return false
+end
+
+-- Limpar todas as quests puladas (usar quando mudar de animal ou relogar)
+function v50.clearSkippedQuests(...)
+  v50.questStallTracker.skippedQuests = {}
+  v50.questStallTracker.currentQuestId = nil
+  v50.questStallTracker.lastProgressAt = 0
+  v52 = "Quests puladas limpas"
+end
+
 function v50.questEntryZoneHint(p1559, ...)
   local entry = type(p1559) == "table" and p1559.entry or p1559
   local v3987 = {}
@@ -55272,16 +55356,67 @@ function v50._getQuestBucket(p1621, ...)
   return v50._normalizeQuestBucket(v4056)
 end
 
+-- TODOS os animais podem nadar (andar pela água)
+-- Retorna sempre true para permitir swim quests
+function v50._canDoSwimQuests(...)
+  return true  -- Qualquer animal pode andar pela água
+end
+
+-- Força ativação do modo swim se houver swim quest pendente
+function v50._forceEnableSwimMode(...)
+  if v50.questSwimActive then return end  -- Já está ativo
+
+  local character = localPlayer and localPlayer.Character
+  if not character then return end
+
+  -- Verificar se há swim quest pendente
+  local hasSwimQuest = false
+  if v50._getAllQuests then
+    local ok, quests = pcall(v50._getAllQuests)
+    if ok and type(quests) == "table" then
+      for _, quest in ipairs(quests) do
+        if quest.props and v50._isSwimQuest and v50._isSwimQuest(quest.props) then
+          if not v50.questGroup or not v50.questGroup.questComplete or not v50.questGroup.questComplete(quest) then
+            hasSwimQuest = true
+            break
+          end
+        end
+      end
+    end
+  end
+
+  if hasSwimQuest and not v50.questSwimActive then
+    v50.questSwimActive = true
+    v50.questSwimReady = true
+    v50.questMoveSubState = "Swimming"
+    v52 = "Swim mode ativado para quest de nadar"
+  end
+end
+
 function v50._getAllQuests(...)
   if rainfireVolcano.name == "JungleLife" then
     return {}
   end
 
   local v4059 = {}
+  local canSwim = v50._canDoSwimQuests()
 
+  -- PRIORIDADE: Quick Tasks PRIMEIRO (duram apenas 10 minutos!)
+  if v50.autoQuickTasks and v50.quickTasksPseudoQuests then
+    local v_ok, quickList = pcall(v50.quickTasksPseudoQuests)
+
+    if v_ok and type(quickList) == "table" then
+      for _, quickQuest in ipairs(quickList) do
+        quickQuest.priority = 1  -- Maior prioridade
+        table.insert(v4059, quickQuest)
+      end
+    end
+  end
+
+  -- Depois Daily, depois Weekly
   for index280, value311 in ipairs({
-    { category = "Daily", dataKey = "DailyQuests" },
-    { category = "Weekly", dataKey = "WeeklyQuests" },
+    { category = "Daily", dataKey = "DailyQuests", priority = 2 },
+    { category = "Weekly", dataKey = "WeeklyQuests", priority = 3 },
   }) do
     for index281, value312 in ipairs(v50._getQuestBucket(value311.dataKey)) do
       local data = value312.data
@@ -55291,28 +55426,36 @@ function v50._getAllQuests(...)
       if v4061 then
         local v4062 = value311.category .. "|" .. data.QuestUniqueKey
 
-        if not v3983[v4062] then
-          table.insert(v4059, {
-            id = v4062,
-            category = value311.category,
-            dataKey = value311.dataKey,
-            entry = data,
-            props = v4061,
-          })
+        -- PULAR quests de nadar se o animal não pode nadar
+        local isSwimQuest = v50._isSwimQuest and v50._isSwimQuest(v4061)
+
+        -- PULAR quests temporariamente travadas
+        local isSkipped = v50.isQuestTemporarilySkipped and v50.isQuestTemporarilySkipped(v4062)
+
+        if isSwimQuest and not canSwim then
+          -- Pula esta quest - animal não pode nadar
+        elseif isSkipped then
+          -- Pula esta quest - está temporariamente skipada por falta de progresso
+        else
+          if not v3983[v4062] then
+            table.insert(v4059, {
+              id = v4062,
+              category = value311.category,
+              dataKey = value311.dataKey,
+              entry = data,
+              props = v4061,
+              priority = value311.priority,  -- Prioridade por categoria
+            })
+          end
         end
       end
     end
   end
 
-  if v50.autoQuickTasks and v50.quickTasksPseudoQuests then
-    local v_ok, quickList = pcall(v50.quickTasksPseudoQuests)
-
-    if v_ok and type(quickList) == "table" then
-      for _, quickQuest in ipairs(quickList) do
-        table.insert(v4059, quickQuest)
-      end
-    end
-  end
+  -- Ordenar por prioridade (1 = Quick, 2 = Daily, 3 = Weekly)
+  table.sort(v4059, function(a, b)
+    return (a.priority or 99) < (b.priority or 99)
+  end)
 
   return v4059
 end
@@ -70214,8 +70357,30 @@ function v50.updateQuestAutomation(...)
     else
       local v4854 = v4790[1]
 
-      autoQuests = "Progressing: "
-        .. tostring(v4854 and v4854.props and v4854.props.Title or "quests")
+      -- VERIFICAR SE QUEST ESTÁ TRAVADA (sem progresso)
+      if v4854 and v4854.id and v50.checkQuestStalled then
+        local progress, maxProgress = nil, nil
+        if v50.questProgressValues then
+          progress, maxProgress = v50.questProgressValues(v4854)
+        end
+
+        -- Verificar se está travada
+        if v50.checkQuestStalled(v4854.id, progress) then
+          -- Quest foi pulada, tentar próxima
+          autoQuests = "Quest pulada (travada): " .. tostring(v4854.props and v4854.props.Title or v4854.id)
+        else
+          -- Atualizar progresso no tracker
+          if v50.updateQuestProgress then
+            v50.updateQuestProgress(v4854.id, progress)
+          end
+
+          autoQuests = "Progressing: "
+            .. tostring(v4854 and v4854.props and v4854.props.Title or "quests")
+        end
+      else
+        autoQuests = "Progressing: "
+          .. tostring(v4854 and v4854.props and v4854.props.Title or "quests")
+      end
     end
   end
 end
@@ -84370,7 +84535,16 @@ do
       if p2360.type == "Run" and not v50.questLandInputActive then
         return "Run quest has no locomotion owner"
       elseif p2360.type == "Swim" and not v50.questSwimActive then
-        return "Swim quest has no swim controller"
+        -- AUTO-ATIVAR modo swim para qualquer animal (todos podem andar pela água)
+        if v50._forceEnableSwimMode then
+          v50._forceEnableSwimMode()
+        end
+        -- Se ainda não ativou, tentar forçar diretamente
+        if not v50.questSwimActive then
+          v50.questSwimActive = true
+          v50.questSwimReady = true
+        end
+        -- Não retornar erro mais - deixar continuar
       elseif p2360.type == "Zone" then
         local v5567 = v50.questCurrentZoneName()
 
